@@ -1,11 +1,19 @@
 name: galaxy-publish
 
-# Keeps Ansible Galaxy in step with main. Every push to main checks whether Galaxy already has the
-# version in galaxy.yml; if not, it builds and publishes it, then tags the commit and creates a
-# GitHub release. Galaxy versions are immutable, so a change only reaches Galaxy when its PR also
-# bumps `version` in galaxy.yml. Merges that don't bump it are a no-op here.
+# Keeps Ansible Galaxy in step with main, after CI. Runs when an ansible-test run on main completes,
+# and on demand. Whatever the trigger, the gate job first fixes the one commit this run may publish
+# and proves it passed CI on main (.github/ci/ci-green.sh): the CI run's commit after a green push
+# run (a merge), main's head for a manual run (which takes no SHA). ansible-test's monthly and
+# manual runs on main start this workflow too; the gate's if: skips them, so they publish nothing.
+# The publish job then checks out that commit and asks Galaxy whether it has the version in
+# galaxy.yml; if not, it builds and publishes it, then tags that commit and creates a GitHub
+# release. Galaxy versions are immutable, so a change only reaches Galaxy when its PR also bumps
+# `version` in galaxy.yml. Merges that don't bump it are a no-op here. Merge one PR at a time and
+# let this finish first (AGENTS.md, Releasing).
 on:
-  push:
+  workflow_run:
+    workflows: [ansible-test]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 
@@ -20,7 +28,54 @@ concurrency:
 # install or image pull would hold the runner that long. Each limit is several
 # times the job's slowest green run (2026-11-01).
 jobs:
+  # Runs before the publish job checks out or publishes anything: no
+  # environment, no secret, a read-only token. The publish job starts only if
+  # this passes. It fails, with the reason as an error, when the commit isn't on
+  # main or any workflow that holds a check main's rulesets require has no
+  # successful push run on main for it (pull_request runs don't count).
+  gate:
+    # After CI: only for a green run triggered by a push to main (a merge).
+    # A red run, and ansible-test's scheduled and manual runs, skip here, and
+    # the publish job with them.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    # Seconds once CI has finished. A manual run that finds main's CI still
+    # running waits for it (--wait, 20 minutes), then fails.
+    timeout-minutes: 30
+    permissions:
+      contents: read  # the gate script; compare/<sha>...main
+      actions: read   # the commit's workflow runs and their jobs
+    outputs:
+      sha: ${{ steps.gate.outputs.sha }}
+    steps:
+      # The gate script comes from the same commit as this workflow file
+      # (github.sha), never from the CI run's head_sha once main has moved on.
+      # After a merge, and on every manual run from main, github.sha is main's
+      # head, which is also the commit the gate judges.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: The commit to publish passed CI on main
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          sha=$(.github/ci/ci-green.sh --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" \
+            --event "$GITHUB_EVENT_NAME" --wait 1200 --sha "$RUN_SHA" --run-event "$RUN_EVENT" \
+            --run-head-branch "$RUN_BRANCH" --run-head-repo "$RUN_REPO" --run-conclusion "$RUN_CONCLUSION")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   publish:
+    needs: gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # The Galaxy token is an environment secret, so only this job, on main, can read it.
@@ -28,9 +83,22 @@ jobs:
     permissions:
       contents: write  # tag + GitHub release after a successful publish
     steps:
+      # Exactly the commit the gate passed. In a workflow_run job GITHUB_SHA is
+      # main's latest commit, not always the CI run's, so nothing falls back to it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
+
+      - name: The checkout is the commit the gate passed
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          head=$(git rev-parse HEAD)
+          if ! [[ $SHA =~ ^[0-9a-f]{40}$ ]] || [ "$head" != "$SHA" ]; then
+            echo "::error::checked out '$head', but the gate passed '$SHA'; nothing published"
+            exit 1
+          fi
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
@@ -99,9 +167,10 @@ jobs:
           NAMESPACE: ${{ steps.meta.outputs.namespace }}
           NAME: ${{ steps.meta.outputs.name }}
           VERSION: ${{ steps.meta.outputs.version }}
+          SHA: ${{ needs.gate.outputs.sha }}
         run: |
           gh release create "v${VERSION}" dist/*.tar.gz \
             --repo "${GITHUB_REPOSITORY}" \
-            --target "${GITHUB_SHA}" \
+            --target "${SHA}" \
             --title "v${VERSION}" \
             --notes "Published to Ansible Galaxy: https://galaxy.ansible.com/ui/repo/published/${NAMESPACE}/${NAME}/?version=${VERSION} — see CHANGELOG.md for what changed."

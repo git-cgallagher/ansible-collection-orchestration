@@ -116,11 +116,22 @@ directions were checked 2026-10-31: `-e time_offset_seconds=0` fails the spaced 
   (`extensions/molecule/requirements.txt` was removed 2026-11-01).
 
 ## Releasing
-**Galaxy follows `main` automatically** (`.github/workflows/galaxy-publish.yml`). On every push to `main` it asks
-Galaxy whether the `galaxy.yml` version exists. If it doesn't, the workflow builds, publishes (and waits for Galaxy's
-import), then tags `v<version>` and creates a GitHub release with the tarball. Galaxy versions are immutable,
-so **to release, bump `version` in `galaxy.yml` and add a `CHANGELOG.md` entry in the same PR**. Merges that don't
-bump it publish nothing.
+**Galaxy follows `main` automatically, after CI** (`.github/workflows/galaxy-publish.yml`). When a merge's
+`ansible-test` push run on `main` passes, and on a manual run, the release gate (below) first proves the commit
+passed CI on `main`. The publish job then checks out that commit and asks Galaxy whether its `galaxy.yml` version
+exists. If it doesn't, the workflow builds, publishes (and waits for Galaxy's import), then tags `v<version>` on that
+commit and creates a GitHub release with the tarball. Galaxy versions are immutable, so **to release, bump
+`version` in `galaxy.yml` and add a `CHANGELOG.md` entry in the same PR**. Merges that don't bump it publish
+nothing. No check enforces a bump (there is no version-bump job here): publishing happens only when `galaxy.yml`
+holds a version Galaxy lacks (0.2.2 is the latest on Galaxy, 2026-12-04), so a shipped change merged without one,
+`README.md` and `CHANGELOG.md` included (both ship in the tarball), reaches Galaxy with the next bump. Before the
+release gate (2026-12-04), the workflow ran on every push to `main` and published without waiting for CI.
+- **Merge one PR at a time and let its `galaxy-publish` run finish.** A version bump now reaches Galaxy after the
+  merge's CI, minutes after the merge instead of seconds. In ansible-collection-isc, a PR merged in that window
+  left `GITHUB_TOKEN` unable to tag the older commit (its workflows differed from `main`'s): `gh release create`
+  failed with HTTP 403 "Resource not accessible by integration" (isc 1.3.1, 2026-10-28). Here
+  the tag step runs only in the run that published, so a re-run finds the version on Galaxy and skips publishing
+  and tagging alike: the tag and GitHub release then have to be made by hand.
 - The token is the `GALAXY_API_KEY` secret in the **`galaxy` environment**, which only `main` can deploy to.
   It isn't a repo secret, so PR workflows can never read it. Until it's set, the workflow skips publishing with a
   warning and stays green. After adding it, re-run the workflow (Actions → galaxy-publish → Run workflow).
@@ -135,6 +146,72 @@ bump it publish nothing.
   an API token, then run `gh secret set GALAXY_API_KEY --env galaxy --repo git-cgallagher/ansible-collection-orchestration`.
   It prompts for the value, so the token never reaches shell history or chat.
 
+### The release gate
+**Only a commit that passed CI on `main` is published** (2026-12-04, the gate `git_cgallagher.aws` piloted). Every
+`galaxy-publish.yml` run starts with the `gate` job, which runs `.github/ci/ci-green.sh` before the publish job
+checks anything out:
+1. It fixes one commit: the CI run's `head_sha` after `ansible-test`, or `main`'s head, resolved once, for a manual
+   run. A manual run takes no SHA, so no caller picks the commit.
+2. It requires that commit on `main` (`compare/<sha>...main` is `identical` or `ahead`).
+3. Every check `main`'s rulesets require (all 10 are `ansible-test` jobs) must be a job in that commit's **push**
+   run on `main` in this repository. Each such job must be success, or skipped, and the run must have concluded
+   success.
+
+Any error, missing run or red run fails the job with the reason as an `::error::`, and nothing is published. The
+`publish` job then checks out, publishes and tags exactly the commit the gate printed, and checks the checkout
+against it. The gate job has no environment or secret. Its token is `contents: read` plus `actions: read` (to list
+the runs); the publish job keeps `contents: write` and the `galaxy` environment. The gate script comes from the
+same commit as the running workflow file (`github.sha`), never from the CI run's `head_sha` once `main` has moved
+on. After a merge, and on every manual run from `main`, that is `main`'s head, which is also the commit the gate
+judges. `ansible-test`'s monthly and manual runs on `main` start `galaxy-publish` too: the gate's `if:` skips
+those runs and any red run, and the publish job with them. There is no weekly publish run here (aws has one), so a
+publish run that fails or is cancelled stays undone until the next merge or a manual run from `main`.
+
+Both scripts are copied byte for byte from `git-cgallagher/ansible-collection-aws`, so their comments name aws's
+`release.yml` and `lint` job: here they are `galaxy-publish.yml` and the `release gate tests` job in
+`ansible-test.yml`. Change them in aws first, copy them back, and compare `git hash-object` with aws's blobs.
+`.github/ci/ci-green-test.sh` tests the gate offline, including the exact command line the gate step passes on
+each trigger (`step_args` in the suite, `--wait 1200` included), so if this repo's gate step ever passes other
+flags, the suite no longer tests it.
+
+```bash
+# offline tests, with a fake gh (needs jq); CI's `release gate tests` job runs them
+.github/ci/ci-green-test.sh
+# live and read-only, with your gh login: prints the commit a manual run would publish, or fails with the reason
+.github/ci/ci-green.sh --repo git-cgallagher/ansible-collection-orchestration --ref refs/heads/main \
+  --event workflow_dispatch
+# what the run after CI does for a given commit
+.github/ci/ci-green.sh --repo git-cgallagher/ansible-collection-orchestration --ref refs/heads/main \
+  --event workflow_run --sha <40-character sha> --run-event push --run-head-branch main \
+  --run-head-repo git-cgallagher/ansible-collection-orchestration --run-conclusion success
+```
+
+- ⚠️ **The release gate counts only push runs on `main`.** A pull request's CI doesn't count. A PR head that came
+  in by merge commit is on `main`, but its only runs are pull_request runs, so the gate refuses it; the merge
+  commit's own push run is what counts. A manual run publishes `main`'s head only, and a manual run started on any
+  other branch fails at the gate. When a manual run finds `main`'s CI still running, the gate waits up to 20
+  minutes, then fails; the publish run after that CI run publishes it.
+- ⚠️ **A new required check must run on push to `main`**, or every publish run fails at the gate with "is not a
+  job in any push run". So no PR-only workflow and no `paths:` filter for a workflow that holds a required check.
+  A job that is skipped on push is fine. The gate reads today's rules, so add a check to the ruleset only once
+  `main`'s latest push run has that job; until the next merge, manual runs fail otherwise.
+- ⚠️ **`main`'s push run is deleted after 90 days.** Since 2026-10-01 GitHub's Actions retention covers workflow
+  runs and checks too, and 90 days is the most a public repository can keep (this one is set to 90). So about 90
+  days after the last merge, a manual run's gate fails with "no push run on main" until something merges. Nothing
+  is published, which is correct. With no scheduled publish run, nothing turns red on its own; any merge to `main`
+  gives the gate a fresh run.
+- ⚠️ **A required check whose job was skipped on the push run counts as passing.** That is GitHub's own rule for
+  required checks: a job skipped by its `if:` reports success. No required job here is skipped on push today. A
+  merged change that skips required jobs on push passes the gate too. Like any merged change that weakens CI,
+  catching it is code review's job, not the gate's.
+- ⚠️ **While the gate waits, a third trigger cancels the pending run.** A `galaxy-publish` run holds the
+  `galaxy-publish` concurrency group from start to finish, and the gate's wait (up to 20 minutes, `--wait 1200`,
+  when a manual run finds `main`'s CI running) makes that window longer. GitHub keeps one pending run per group
+  (the default `queue: single`), so a third trigger in that window cancels the pending run and takes its place.
+  `ansible-test`'s monthly and manual runs on `main` start `galaxy-publish` runs too, which skip the gate, so the
+  run that takes the place may publish nothing. Nothing wrong is published; the next merge's run or a manual run
+  from `main` publishes `main`'s head.
+
 ## Repo security (public repo)
 - `main` is protected by the ruleset **"main protection"**: changes go through a PR, force-push and deletion are
   blocked, there's no bypass, and 10 checks are required: the 9 `stable-*` checks
@@ -145,7 +222,9 @@ bump it publish nothing.
   Never replace a pin with a tag.
 - Every CI job sets `timeout-minutes` (2026-11-01): GitHub's default is 6 hours, and a stalled install would
   hold the runner that long. 15 minutes for each job (30 for `molecule`, whose step keeps its own 15), several
-  times their slowest green run. A new job needs one too.
+  times their slowest green run. A new job needs one too. `release gate tests` (2026-12-04) has 10, the floor:
+  it runs an offline suite for under a minute. `galaxy-publish.yml`'s `gate` job has 30: it takes seconds, but a
+  manual run may wait up to 20 minutes for `main`'s CI (Releasing, The release gate).
 - Secret scanning, push protection, Dependabot alerts and security updates, and private vulnerability
   reporting are on (`SECURITY.md`).
 - **CodeQL** default setup is on (since 2026-10-28) for **`python` and `actions`**, with the default query suite.
@@ -161,3 +240,6 @@ bump it publish nothing.
 ## Conventions
 - License is GPL-3.0-or-later, and must stay so: the plugin subclasses GPL code from ansible-core.
 - Branch + PR; `main` is protected by convention.
+- **Only a commit that passed CI on `main` is published** (release gate, 2026-12-04): `galaxy-publish.yml` runs
+  after `ansible-test` on `main`, and its `gate` job checks the commit before the publish job checks anything out
+  (Releasing, The release gate). Keep every workflow that holds a required check running on push to `main`.

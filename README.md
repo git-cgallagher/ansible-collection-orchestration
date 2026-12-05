@@ -241,8 +241,8 @@ more. Set the gap comfortably larger than that variation.
 ## Releasing
 
 Galaxy follows `main`. To release, bump `version` in `galaxy.yml` and add a `CHANGELOG.md` entry in the PR.
-When it merges, the `galaxy-publish` workflow publishes that version to Galaxy, tags it and creates a GitHub
-release. Merges that don't change the version publish nothing.
+When it merges and its CI run on `main` passes, the `galaxy-publish` workflow publishes that version to Galaxy,
+tags that commit and creates a GitHub release. Merges that don't change the version publish nothing.
 
 ## Development
 
